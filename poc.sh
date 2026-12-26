@@ -15,10 +15,19 @@
 #   The victim equivocates on NEITHER chain. The equivocation is manufactured
 #   by composing evidence across chains.
 #
+#   UNBOUNDED LOCK. The CIP-173 replay watermark refuses a repeat of the SAME
+#   offence epoch, but admits any STRICTLY LATER one. A dual-chain validator
+#   keeps producing fresh (epoch, round) collisions, so the attacker can
+#   dispute again at each new epoch. relock_all() floors every stake item to
+#   max(own_exit_view, now + dispute_locked_views), so each dispute pushes the
+#   unlock deadline further out. The lock is not a bounded six months: it
+#   persists for as long as the victim keeps operating on both chains.
+#
 # PROOF STRUCTURE
 #   Phase 1  Two independent PosState chains sharing validator keys.
 #            Deterministic and authoritative: verification, clean attribution,
-#            committee exclusion, full-committee halt, complete fund cycle.
+#            committee exclusion, rolling relock, full-committee halt, and the
+#            complete fund cycle across BOTH deadlines.
 #   Phase 2  Two independent 4-node localnets registering identical validator
 #            keys. Evidence is composed from each network's real certified tip
 #            and submitted as ONE ordinary dispute transaction on chain B.
@@ -96,6 +105,12 @@ echo "[1/8] Chain-binding audit..."
   echo "--- the proposer's signed surface ---"
   grep -n -A10 'pub struct BlockDataUnchecked' "$BD"
   echo
+  echo "--- the replay watermark: strictly-later epoch, not different evidence ---"
+  awk '/fn check_dispute_admissible/,/^    }/' "$TT/term_state.rs" | head -40
+  echo
+  echo "--- relock_all: flooring, so the deadline only moves forward ---"
+  awk '/fn relock_all/,/^    }/' "$TT/term_state/lock_status.rs" | head -40
+  echo
   echo "--- validator key storage: encrypted PKCS#8, empty password in test mode ---"
   sed -n '22,46p' "$KF"
   echo
@@ -103,7 +118,7 @@ echo "[1/8] Chain-binding audit..."
   echo "  (3) valid proposer signature over block_data (4) same epoch/round"
   echo "  (5) distinct block ids. None binds a chain, and the embedded quorum"
   echo "  certificate is not verified at all. A pair composed across two"
-  echo "  chains passes all five."
+  echo "  chains passes all five, at every new epoch, indefinitely."
 } > "$OUT/chain-binding.txt" 2>&1
 echo "      -> $OUT/chain-binding.txt"
 
@@ -119,6 +134,11 @@ cat > "$EXECUTOR_DIR/tests/crosschain_dispute.rs" <<'RUST_EOF'
 //! Two independent PosState chains register the SAME validator keys (operator
 //! key reuse). The victim proposes honestly on each. Composing one Proposal
 //! from each chain produces evidence that passes every post-CIP-173 check.
+//!
+//! The replay watermark refuses a repeat of the SAME offence epoch but admits
+//! any strictly later one, and relock_all() floors stake to the new deadline.
+//! A dual-chain validator keeps producing fresh collisions, so the lock rolls
+//! forward without bound.
 //!
 //! Real BLS12-381, real BCS, real PosState, real verify_dispute /
 //! validate_dispute / forfeit_node / next_view. No stubs, no mocks.
@@ -385,7 +405,66 @@ fn crosschain_dispute_evidence() {
     assert!(last.3 > 0);
     println!("  >>> validator1 EXCLUDED. Chain B still finalizes: targeted griefing.");
 
-    banner("STEP 5 — IMPACT 2: repeat against every validator -> PoS finality halts");
+    // -----------------------------------------------------------------------
+    // ROLLING RELOCK. The victim keeps behaving honestly on both chains, so at
+    // every new epoch it produces a fresh pair of genuinely-signed proposals.
+    // The CIP-173 watermark (check_dispute_admissible) refuses a repeat of the
+    // SAME offence epoch, but admits any STRICTLY LATER one -- it bounds
+    // replays, not a stream of new offences. relock_all() then floors every
+    // stake item to max(own_exit_view, now + dispute_locked_views), so the
+    // unlock deadline moves forward again.
+    //
+    // The deadline is measured BEHAVIOURALLY in STEP 6, using only the public
+    // LockStatus API: nothing releases at the FIRST deadline, and the stake
+    // releases only at the SECOND. The arithmetic below is derived from the
+    // config set above and is verified by those observations.
+    // -----------------------------------------------------------------------
+    banner("STEP 4b — IMPACT 2: fresh cross-chain evidence ROLLS the relock forward");
+    let v_second = chain_b.current_view();
+    let e_new = chain_b.epoch_state().epoch;
+    assert!(e_new > epoch,
+        "a strictly later offence epoch is required ({} -> {})", epoch, e_new);
+    let d1 = view + DISPUTE_LOCK;      // unlock deadline set by dispute #1
+    let d2 = v_second + DISPUTE_LOCK;  // unlock deadline set by dispute #2
+    println!("  dispute #1 : view {}  offence epoch {}  ->  unlock deadline {}",
+        view, epoch, d1);
+    println!("  dispute #2 : view {}  offence epoch {}  ->  unlock deadline {}",
+        v_second, e_new, d2);
+    assert!(d2 > d1, "the second deadline must be strictly later");
+
+    // The victim proposes honestly again, on both chains, at the new epoch.
+    let ba2 = real_proposal(victim.addr, PROP_ROUND, chain_qc(SEED_A, e_new), v_signer);
+    let bb2 = real_proposal(victim.addr, PROP_ROUND, chain_qc(SEED_B, e_new), v_signer);
+    assert_ne!(ba2.id(), ba.id(), "this must be FRESH evidence, not a replay");
+    assert_ne!(bb2.id(), bb.id());
+    assert_ne!(ba2.id(), bb2.id());
+    let payload2 = dispute_payload(victim, &ba2, &bb2);
+    let r_second = submit_dispute(
+        &mut chain_b, &payload2, &attacker, &attacker_signer, v_second);
+    println!("  re-dispute at a later epoch: verify_dispute = {:?}", r_second);
+    assert!(r_second.is_some(), "re-dispute at a later epoch must be admissible");
+    assert_eq!(r_second.unwrap(), e_new);
+    println!("  >>> ACCEPTED AGAIN. Same victim, same honest behaviour, new epoch.");
+    println!("  >>> unlock deadline moved {} -> {}  (+{} views)", d1, d2, d2 - d1);
+    println!("  >>> mainnet equivalent: +{} views (~6 months) PER dispute",
+        MAINNET_DISPUTE_LOCK);
+
+    // CONTROL: replaying the ORIGINAL evidence must still be refused. This is
+    // what separates the finding from a replay-protection bug. The watermark
+    // works; it simply does not bound a stream of NEW cross-chain offences.
+    let replay_offense = verify_dispute(&payload, v_second);
+    assert!(replay_offense.is_some(),
+        "the original evidence is still well-formed; only admissibility differs");
+    let replay_admitted = chain_b.validate_dispute(&payload, replay_offense.unwrap());
+    println!("  replay of the ORIGINAL epoch-{} evidence -> rejected = {}",
+        epoch, replay_admitted.is_err());
+    assert!(replay_admitted.is_err(),
+        "a replay of the same offence epoch must be refused by the watermark");
+    println!("  >>> Replay IS blocked. Fresh cross-chain evidence is NOT.");
+    println!("  >>> The lock is therefore UNBOUNDED while the victim keeps");
+    println!("      operating on both chains. Proven behaviourally in STEP 6.");
+
+    banner("STEP 5 — IMPACT 3: repeat against every validator -> PoS finality halts");
     let e2 = chain_b.epoch_state().epoch;
     let v2 = chain_b.current_view();
     for i in 1..NUM_VALIDATORS {
@@ -397,7 +476,8 @@ fn crosschain_dispute_evidence() {
         println!("  {:<12} verify_dispute = {:?} -> FORFEITED", a.name, r);
         assert!(r.is_some());
     }
-    let target2 = ((v2 / ROUND_PER_TERM) + 2) * ROUND_PER_TERM;
+    let mut target2 = ((v2 / ROUND_PER_TERM) + 1) * ROUND_PER_TERM;
+    if target2 <= v2 { target2 += ROUND_PER_TERM; }
     let (eps2, _) = advance(&mut chain_b, target2, victim.addr, true);
     let l2 = eps2.last().expect("boundary");
     println!("\nnew epoch {} -> members = {}  total_power = {}", l2.1, l2.2, l2.3);
@@ -405,13 +485,17 @@ fn crosschain_dispute_evidence() {
     println!("  >>> NO VALIDATOR HAS VOTING POWER. No QC can form.");
     println!("  >>> PoS FINALITY HALTS. PoW blocks can no longer be finalized.");
 
-    banner("STEP 6 — IMPACT 3: withdrawal suppressed, then the relock expires");
+    banner("STEP 6 — IMPACT 4: normal maturity AND the first deadline both suppressed");
     let normal_maturity = view + OUT_QUEUE;
-    let relock_deadline = view + DISPUTE_LOCK;
-    println!("  dispute filed at view     : {}", view);
-    println!("  normal withdrawal maturity: {}  (mainnet: +{})", normal_maturity, MAINNET_OUT_QUEUE);
-    println!("  dispute relock deadline   : {}  (mainnet: +{} = ~6 months)",
-        relock_deadline, MAINNET_DISPUTE_LOCK);
+    println!("  dispute #1 filed at view   : {}", view);
+    println!("  normal withdrawal maturity : {}  (mainnet: +{})",
+        normal_maturity, MAINNET_OUT_QUEUE);
+    println!("  dispute #1 unlock deadline : {}  (mainnet: +{})", d1, MAINNET_DISPUTE_LOCK);
+    println!("  dispute #2 unlock deadline : {}  (rolled forward by {} views)", d2, d2 - d1);
+
+    // (a) The normal withdrawal schedule.
+    assert!(normal_maturity > chain_b.current_view(),
+        "checkpoint must lie in the future, or the observation is vacuous");
     let (_, u_normal) = advance(&mut chain_b, normal_maturity, victim.addr, false);
     let ls = chain_b.account_node_data(victim.addr).unwrap().lock_status();
     println!("\nat NORMAL maturity (view {}):", chain_b.current_view());
@@ -420,25 +504,52 @@ fn crosschain_dispute_evidence() {
     assert_eq!(u_normal, 0); assert_eq!(ls.unlocked_votes(), 0);
     println!("    >>> PoS does NOT tell the PoW staking contract to release.");
     println!("    >>> Staking.withdraw bails: 'not enough unlocked staking balance'.");
-    let (_, u_relock) = advance(&mut chain_b, relock_deadline + 1, victim.addr, false);
+
+    // (b) The FIRST dispute's deadline. This is the rolling-relock proof: the
+    //     original deadline comes and goes and nothing is released, because a
+    //     second dispute on fresh cross-chain evidence pushed it out.
+    assert!(d1 + 1 > chain_b.current_view(), "checkpoint must lie in the future");
+    let (_, u_d1) = advance(&mut chain_b, d1 + 1, victim.addr, false);
+    let ls_d1 = chain_b.account_node_data(victim.addr).unwrap().lock_status();
+    println!("\nat the ORIGINAL dispute deadline (view {}):", chain_b.current_view());
+    println!("    unlocked_votes()                = {}", ls_d1.unlocked_votes());
+    println!("    UnlockEvent emitted for victim1 = {}", u_d1);
+    assert_eq!(u_d1, 0,
+        "the rolled relock must suppress release at the ORIGINAL deadline");
+    assert_eq!(ls_d1.unlocked_votes(), 0);
+    println!("    >>> The first dispute's deadline PASSED and NOTHING released.");
+    println!("    >>> The second dispute pushed it out. This is a ROLLING lock,");
+    println!("        not a bounded six-month penalty.");
+
+    // (c) The rolled deadline. Funds release only here.
+    assert!(d2 + 1 > chain_b.current_view(), "checkpoint must lie in the future");
+    let (_, u_d2) = advance(&mut chain_b, d2 + 1, victim.addr, false);
     let ls2 = chain_b.account_node_data(victim.addr).unwrap().lock_status();
-    println!("\nat RELOCK deadline (view {}):", chain_b.current_view());
+    println!("\nat the ROLLED deadline (view {}):", chain_b.current_view());
     println!("    unlocked_votes()                = {}", ls2.unlocked_votes());
-    println!("    UnlockEvent emitted for victim1 = {}", u_relock);
-    assert!(u_relock >= 1); assert_eq!(ls2.unlocked_votes(), VOTES);
-    println!("    >>> Funds release only after the dispute lock, not the normal schedule.");
-    println!("    >>> On mainnet this delay is {} views (~6 months).", MAINNET_DISPUTE_LOCK);
+    println!("    UnlockEvent emitted for victim1 = {}", u_d2);
+    assert!(u_d2 >= 1); assert_eq!(ls2.unlocked_votes(), VOTES);
+    println!("    >>> Funds release only after the LAST dispute's lock.");
+    println!("    >>> Each new dispute adds {} views (~6 months) on mainnet.",
+        MAINNET_DISPUTE_LOCK);
+    println!("    >>> N disputes => ~6N months. The victim's only escape is to");
+    println!("        stop using the same key on two chains, i.e. abandon one");
+    println!("        of its deployments.");
 
     banner("VERDICT");
     println!("  gate state         : CIP-173 ACTIVE, CIP-156 ACTIVE (post-fix)");
-    println!("  victim misbehaviour: NONE on either chain");
-    println!("  attacker cost      : 1000 CFX stake + {} ordinary transactions", NUM_VALIDATORS);
+    println!("  victim misbehaviour: NONE on either chain, at any epoch");
+    println!("  attacker cost      : 1000 CFX stake + {} ordinary transactions",
+        NUM_VALIDATORS + 1);
     println!("  root cause         : dispute evidence carries no chain binding");
     println!("  impact 1           : targeted validator excluded from the committee");
-    println!("  impact 2           : committee emptied -> PoS finality HALT");
-    println!("  impact 3           : withdrawal suppressed for the full dispute lock");
-    println!("  controls           : single-chain REJECTED, foreign author REJECTED");
-    println!("  RESULT             : CONFIRMED — SURVIVES CIP-173\n");
+    println!("  impact 2           : relock ROLLS forward on each fresh offence epoch");
+    println!("  impact 3           : committee emptied -> PoS finality HALT");
+    println!("  impact 4           : release suppressed at normal maturity AND at the");
+    println!("                       first dispute deadline; only the last one pays");
+    println!("  controls           : single-chain REJECTED, foreign author REJECTED,");
+    println!("                       same-epoch replay REJECTED (watermark works)");
+    println!("  RESULT             : CONFIRMED — SURVIVES CIP-173, LOCK IS UNBOUNDED\n");
 }
 RUST_EOF
 sed -i.bak "s/EXECUTOR_CRATE_PLACEHOLDER/${CRATE_NAME}/g" "$EXECUTOR_DIR/tests/crosschain_dispute.rs"
@@ -450,7 +561,7 @@ set +e
   > "$OUT/phase1.txt" 2>&1
 P1=$?
 set -e
-grep -E "STEP |verify_dispute|availableVotes|attribution|>>>|RESULT|panicked|^error" \
+grep -E "STEP |verify_dispute|re-dispute|replay|deadline|availableVotes|unlocked_votes|UnlockEvent|attribution|>>>|RESULT|panicked|^error" \
   "$OUT/phase1.txt" | sed 's/^/    /' || true
 [ "$P1" -eq 0 ] || { echo "    Phase 1 FAILED — see $OUT/phase1.txt"; exit 1; }
 echo "    >>> Phase 1 PASS"
@@ -1357,7 +1468,7 @@ def test_chain_b(network):
     print("  ZERO equivocation on all four nodes; victim node never touched.")
     print(f"  Victim availableVotes {before[victim]} -> 0; others unchanged.")
     print("  Victim excluded from the next-term committee.")
-    print("  Full fund-lock cycle and halt escalation proven in Phase 1.")
+    print("  Rolling relock, fund cycle and halt escalation proven in Phase 1.")
     print("  RESULT: CONFIRMED ON TWO LIVE NETWORKS\n", flush=True)
 PY
 
