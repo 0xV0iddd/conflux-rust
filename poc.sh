@@ -1,57 +1,68 @@
 #!/usr/bin/env bash
 # ============================================================================
-# poc.sh — LEAD C: Cross-Chain Dispute Evidence Composition (Conflux PoS)
-# SELF-CONTAINED. No sidecar scripts, no absolute paths.
+# poc.sh — Cross-Chain Dispute Evidence Composition (Conflux PoS)
 #
-# THE BUG
+# FINDING
 #   Dispute evidence carries no chain binding. chain_id exists only in the
 #   RawTransaction envelope; it is absent from Block, BlockData, VoteData,
-#   QuorumCert, LedgerInfo and DisputePayload. A validator reusing its PoS key
-#   on two chains signs ONE honest Proposal per (epoch, round) on EACH chain.
-#   Both carry valid proposer signatures by that validator, both name the same
-#   author, both share epoch/round, and their block ids differ. The composed
-#   pair therefore satisfies EVERY post-CIP-173 requirement.
-#   The victim equivocates on NEITHER chain.
+#   QuorumCert, LedgerInfo and DisputePayload. A validator that reuses its PoS
+#   key on two chains signs ONE honest Proposal per (epoch, round) on EACH
+#   chain. Both carry genuine proposer signatures by that validator, both name
+#   the same author, both share epoch/round, and their block ids differ because
+#   each certifies its own chain's tip. The composed pair therefore satisfies
+#   EVERY post-CIP-173 requirement.
 #
-# PHASE 1  Two independent PosState chains. Deterministic, authoritative.
-#          verify -> forfeit -> committee exclusion -> halt -> full fund cycle.
-# PHASE 2  TWO independent 4-node localnets, IDENTICAL genesis validator keys.
-#          Evidence built from each network's REAL consensus tip. ONE dispute
-#          transaction injected through the pos mempool's own channel.
+#   The victim equivocates on NEITHER chain. The equivocation is manufactured
+#   by composing evidence across chains.
+#
+# PROOF STRUCTURE
+#   Phase 1  Two independent PosState chains sharing validator keys.
+#            Deterministic and authoritative: verification, clean attribution,
+#            committee exclusion, full-committee halt, complete fund cycle.
+#   Phase 2  Two independent 4-node localnets registering identical validator
+#            keys. Evidence is composed from each network's real certified tip
+#            and submitted as ONE ordinary dispute transaction on chain B.
 #
 # ROLE SEPARATION
-#   Signing plays the VALIDATOR (the operator owns the local genesis key).
-#   The ATTACK path receives only two PUBLIC blocks + PUBLIC registry keys.
+#   Proposal signing plays the VALIDATOR: the harness controls the local test
+#   genesis, so it signs exactly as that validator's node would. The ATTACK
+#   path receives only the two public blocks and the victim's public registry
+#   keys; it never signs as the victim.
 #
-# Usage:  ./poc.sh                 full run
-#         POC_PHASE2=0 ./poc.sh    Phase 1 only
-#         POC_TRIES=3 ./poc.sh     more fresh networks per stage
+# USAGE
+#   ./poc.sh                  full proof
+#   POC_PHASE2=0 ./poc.sh     Phase 1 only
+#   POC_TRIES=3 ./poc.sh      more fresh networks per stage
 # ============================================================================
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"; export ROOT_DIR
+
 EXECUTOR_DIR="$ROOT_DIR/crates/pos/consensus/executor"
-OUT="$ROOT_DIR/poc-output-leadc"; mkdir -p "$OUT"
+OUT="$ROOT_DIR/poc-output"; mkdir -p "$OUT"
 export POC_PHASE2="${POC_PHASE2:-1}"
 export POC_TRIES="${POC_TRIES:-2}"
 
 echo "=================================================================="
-echo " LEAD C — CROSS-CHAIN DISPUTE EVIDENCE COMPOSITION"
+echo " CROSS-CHAIN DISPUTE EVIDENCE COMPOSITION"
 echo "=================================================================="
 
+# ---------------------------------------------------------------------------
+# [0/8] Preflight — pin every API the proof depends on
+# ---------------------------------------------------------------------------
 BD="$ROOT_DIR/crates/pos/consensus/consensus-types/src/block_data.rs"
 VC="$ROOT_DIR/crates/pos/types/types/src/validator_config.rs"
 VS="$ROOT_DIR/crates/pos/types/types/src/validator_signer.rs"
 KF="$ROOT_DIR/crates/pos/crypto/crypto/src/key_file.rs"
-grep -q 'pub fn new_proposal' "$BD" || { echo "[!] BlockData::new_proposal not public"; exit 1; }
-grep -q 'ConsensusPrivateKey' "$VC" || { echo "[!] ConsensusPrivateKey absent"; exit 1; }
-grep -q 'pub fn new' "$VS"          || { echo "[!] ValidatorSigner::new absent"; exit 1; }
-grep -q 'pub fn load_pri_key' "$KF" || { echo "[!] key_file::load_pri_key absent"; exit 1; }
+grep -q 'pub fn new_proposal'  "$BD" || { echo "[!] BlockData::new_proposal not public"; exit 1; }
+grep -q 'ConsensusPrivateKey'  "$VC" || { echo "[!] ConsensusPrivateKey absent"; exit 1; }
+grep -q 'pub fn new'           "$VS" || { echo "[!] ValidatorSigner::new absent"; exit 1; }
+grep -q 'pub fn load_pri_key'  "$KF" || { echo "[!] key_file::load_pri_key absent"; exit 1; }
 command -v cargo >/dev/null || { echo "ERROR: cargo missing"; exit 1; }
 CRATE_NAME="$(awk -F\" '/^name[[:space:]]*=/{print $2; exit}' "$EXECUTOR_DIR/Cargo.toml" | tr '-' '_')"
 CRATE_NAME="${CRATE_NAME:-executor}"
 echo "[0/8] preflight OK   executor crate = $CRATE_NAME"
-rm -f "$OUT/netA-PASS.txt" "$OUT/netB-PASS.txt" "$OUT/phase2-status.json"
+rm -f "$OUT/chainA-PASS.txt" "$OUT/chainB-PASS.txt" "$OUT/phase2-status.json"
 
 # ---------------------------------------------------------------------------
 # [1/8] Static evidence: no chain binding anywhere in the evidence graph
@@ -60,6 +71,8 @@ echo "[1/8] Chain-binding audit..."
 {
   set +e +o pipefail
   echo "=== CHAIN-BINDING AUDIT :: $(date -u +%FT%TZ) ==="
+  echo "Question: does any field of the signed evidence bind it to a chain?"
+  echo
   CT="$ROOT_DIR/crates/pos/consensus/consensus-types/src"
   TT="$ROOT_DIR/crates/pos/types/types/src"
   for f in "$CT/block.rs" "$CT/block_data.rs" "$CT/vote_data.rs" \
@@ -70,33 +83,45 @@ echo "[1/8] Chain-binding audit..."
       printf '  %-56s FILE ABSENT\n' "${f#$ROOT_DIR/}"
     fi
   done
-  echo; echo "--- DisputePayload: the evidence container ---"
+  echo
+  echo "--- DisputePayload: the evidence container ---"
   grep -n -A8 'pub struct DisputePayload' "$TT/transaction/mod.rs"
-  echo; echo "--- chain_id: transaction ENVELOPE only ---"
+  echo
+  echo "--- chain_id appears in the transaction ENVELOPE only ---"
   grep -n 'chain_id' "$TT/transaction/mod.rs" | head -6
-  echo; echo "--- every post-CIP-173 check ---"
-  sed -n '236,262p' "$ROOT_DIR/crates/pos/consensus/executor/src/vm.rs"
-  echo; echo "--- key loader: encrypted PKCS#8, empty password in test mode ---"
+  echo
+  echo "--- every post-CIP-173 evidence check ---"
+  awk '/fn verify_dispute_proposal/,/^}/' "$ROOT_DIR/crates/pos/consensus/executor/src/vm.rs" | head -40
+  echo
+  echo "--- the proposer's signed surface ---"
+  grep -n -A10 'pub struct BlockDataUnchecked' "$BD"
+  echo
+  echo "--- validator key storage: encrypted PKCS#8, empty password in test mode ---"
   sed -n '22,46p' "$KF"
   echo
-  echo "  VERDICT: (1) Proposal type (2) author == accused (3) valid proposer"
-  echo "  signature (4) same epoch/round (5) distinct block ids. NONE binds a"
-  echo "  chain. A pair composed across two chains passes all five."
+  echo "  VERDICT: the checks are (1) Proposal type (2) author == accused"
+  echo "  (3) valid proposer signature over block_data (4) same epoch/round"
+  echo "  (5) distinct block ids. None binds a chain, and the embedded quorum"
+  echo "  certificate is not verified at all. A pair composed across two"
+  echo "  chains passes all five."
 } > "$OUT/chain-binding.txt" 2>&1
 echo "      -> $OUT/chain-binding.txt"
 
 # ---------------------------------------------------------------------------
-# [2/8] PHASE 1 — two independent PosState chains (authoritative, UNCHANGED)
+# [2/8] Phase 1 — two independent PosState chains
 # ---------------------------------------------------------------------------
 echo "[2/8] Writing Phase 1..."
 mkdir -p "$EXECUTOR_DIR/tests"
-cat > "$EXECUTOR_DIR/tests/leadc_poc.rs" <<'RUST_EOF'
+cat > "$EXECUTOR_DIR/tests/crosschain_dispute.rs" <<'RUST_EOF'
 //! ===========================================================================
-//! LEAD C — Cross-chain dispute evidence composition. CIP-173 IS ACTIVE.
+//! Cross-chain dispute evidence composition. CIP-173 IS ACTIVE.
+//!
 //! Two independent PosState chains register the SAME validator keys (operator
 //! key reuse). The victim proposes honestly on each. Composing one Proposal
 //! from each chain produces evidence that passes every post-CIP-173 check.
-//! Real BLS12-381, real BCS, real PosState, real verify_dispute/forfeit_node.
+//!
+//! Real BLS12-381, real BCS, real PosState, real verify_dispute /
+//! validate_dispute / forfeit_node / next_view. No stubs, no mocks.
 //! ===========================================================================
 use std::collections::BTreeMap;
 use consensus_types::{
@@ -122,7 +147,8 @@ const M: u64 = u64::MAX;
 const ROUND_PER_TERM: u64 = 60;
 const TERM_MAX_SIZE: usize = 10_000;
 const TERM_ELECTED_SIZE: usize = 50;
-// Time-compressed so the FULL lock cycle is observed. Mainnet values printed.
+// Time constants are compressed so the FULL lock cycle is observed in one
+// run. The corresponding mainnet values are printed at every step.
 const IN_QUEUE: u64 = 200;              // mainnet: 10_080
 const OUT_QUEUE: u64 = 200;             // mainnet: 10_080
 const DISPUTE_LOCK: u64 = 600;          // mainnet: 518_400 (~6 months)
@@ -252,7 +278,7 @@ fn submit_dispute(
 }
 
 #[test]
-fn leadc_cross_chain_dispute() {
+fn crosschain_dispute_evidence() {
     POS_STATE_CONFIG.set(PosStateConfig::new(
         ROUND_PER_TERM, TERM_MAX_SIZE, TERM_ELECTED_SIZE, IN_QUEUE, OUT_QUEUE,
         M, 0, 0, M, M, M, 0, 0, ROUND_PER_TERM,
@@ -261,7 +287,7 @@ fn leadc_cross_chain_dispute() {
         0,              // cip173_transition_view  = ACTIVE
     )).expect("POS_STATE_CONFIG set once");
 
-    banner("LEAD C — CROSS-CHAIN DISPUTE EVIDENCE COMPOSITION");
+    banner("CROSS-CHAIN DISPUTE EVIDENCE COMPOSITION");
     println!("  pos_cip173_transition_view : 0  (CIP-173 ACTIVE — NOT the pre-gate bug)");
     println!("  pos_cip156_transition_view : 0  (CIP-156 ACTIVE — penalty is a RELOCK)");
     println!("  dispute lock (test)        : {} views   [mainnet: {} = ~6 months]",
@@ -325,7 +351,7 @@ fn leadc_cross_chain_dispute() {
     println!("  mempool admit : OK (registered sender)");
     println!("  BLS signature : OK (attacker's own key)");
     println!("  verify_dispute(CIP-173 ACTIVE) = {:?}", offense);
-    assert!(offense.is_some(), "LEAD C DID NOT REPRODUCE");
+    assert!(offense.is_some(), "the composed cross-chain pair was rejected");
     println!("  >>> ACCEPTED. The victim equivocated on NEITHER chain.");
     snapshot(&chain_b, &all, "AFTER EXPLOIT — same view, immediate effect");
     let after_avail = chain_b.account_node_data(victim.addr).unwrap()
@@ -412,15 +438,15 @@ fn leadc_cross_chain_dispute() {
     println!("  impact 2           : committee emptied -> PoS finality HALT");
     println!("  impact 3           : withdrawal suppressed for the full dispute lock");
     println!("  controls           : single-chain REJECTED, foreign author REJECTED");
-    println!("  RESULT             : LEAD C CONFIRMED — SURVIVES CIP-173\n");
+    println!("  RESULT             : CONFIRMED — SURVIVES CIP-173\n");
 }
 RUST_EOF
-sed -i.bak "s/EXECUTOR_CRATE_PLACEHOLDER/${CRATE_NAME}/g" "$EXECUTOR_DIR/tests/leadc_poc.rs"
-rm -f "$EXECUTOR_DIR/tests/leadc_poc.rs.bak"
+sed -i.bak "s/EXECUTOR_CRATE_PLACEHOLDER/${CRATE_NAME}/g" "$EXECUTOR_DIR/tests/crosschain_dispute.rs"
+rm -f "$EXECUTOR_DIR/tests/crosschain_dispute.rs.bak"
 
 echo "[3/8] Running Phase 1..."
 set +e
-( cd "$EXECUTOR_DIR" && cargo test --release --test leadc_poc -- --nocapture --test-threads=1 ) \
+( cd "$EXECUTOR_DIR" && cargo test --release --test crosschain_dispute -- --nocapture --test-threads=1 ) \
   > "$OUT/phase1.txt" 2>&1
 P1=$?
 set -e
@@ -437,52 +463,52 @@ if [ "$POC_PHASE2" != "1" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# [4/8] v17 dispute transport (BAKED IN) + node binaries + signer
+# [4/8] Dispute-submission transport + node binaries + evidence signer
 #
-# Adds ONE additive test hook: TestCommand::ForceDisputeTx signs the composed
-# dispute with the injector validator's own key and feeds it into the pos
-# mempool through tx_sender -- the SAME channel the equivocation detector
-# uses. No consensus rule, no verification path, no execution path is changed.
-# Idempotent: marker-checked, so re-running is safe.
+# The node ships test hooks for forcing proposals and votes, but none for
+# submitting a dispute transaction. We register one, modelled exactly on the
+# path the equivocation detector already uses: sign with the validator's own
+# key and hand the transaction to tx_sender. Nothing in consensus,
+# verification or execution is altered.
 # ---------------------------------------------------------------------------
-echo "[4/8] Applying v17 dispute transport (idempotent)..."
-python3 - <<'PATCH_EOF'
+echo "[4/8] Registering the dispute-submission hook..."
+python3 - <<'HOOK_EOF'
 import os, sys
 W = os.environ["ROOT_DIR"]
-applied, skipped, failed = [], [], []
+added, present, failed = [], [], []
 
 def load(p): return open(os.path.join(W, p)).read()
 def save(p, s):
     full = os.path.join(W, p)
-    bak = full + ".leadc.bak"
+    bak = full + ".orig"
     if not os.path.exists(bak):
         open(bak, "w").write(load(p))
     open(full, "w").write(s)
 
-def ins(p, anchor, insert, marker, tag):
+def register(p, anchor, insert, marker, tag):
     try:
         src = load(p)
     except IOError:
-        failed.append("%s: FILE MISSING %s" % (tag, p)); return
+        failed.append("%s: file missing %s" % (tag, p)); return
     if marker in src:
-        skipped.append(tag); return
+        present.append(tag); return
     n = src.count(anchor)
     if n != 1:
         failed.append("%s: anchor count=%d (expected 1)" % (tag, n)); return
     save(p, src.replace(anchor, insert + anchor, 1))
-    applied.append(tag)
+    added.append(tag)
 
-ins("crates/cfxcore/core/src/pos/consensus/util/mod.rs",
+register("crates/cfxcore/core/src/pos/consensus/util/mod.rs",
     "    /// Trigger propose_timeout\n    ProposalTimeOut,",
-    '''    /// v17: sign the given dispute payload with this validator's key and
-    /// feed it into the pos mempool through the same channel the
-    /// equivocation detector uses. Everything downstream (proposal, vote,
-    /// QC, commit, dispute execution) is untouched protocol code.
+    '''    /// Sign the given dispute payload with this validator's key and feed
+    /// it into the pos mempool through the same channel the equivocation
+    /// detector uses. Everything downstream (proposal, vote, QC, commit,
+    /// dispute execution) is untouched protocol code.
     ForceDisputeTx(TransactionPayload),
 ''',
     "ForceDisputeTx(TransactionPayload),", "TestCommand variant")
 
-ins("crates/cfxcore/core/src/pos/consensus/epoch_manager.rs",
+register("crates/cfxcore/core/src/pos/consensus/epoch_manager.rs",
     "            TestCommand::ProposalTimeOut => {",
     '''            TestCommand::ForceDisputeTx(payload) => {
                 let p = self.processor_mut();
@@ -491,11 +517,11 @@ ins("crates/cfxcore/core/src/pos/consensus/epoch_manager.rs",
 ''',
     "TestCommand::ForceDisputeTx(payload) => {", "epoch_manager dispatch")
 
-ins("crates/cfxcore/core/src/pos/consensus/round_manager.rs",
+register("crates/cfxcore/core/src/pos/consensus/round_manager.rs",
     "    pub fn get_chosen_proposal(&self) -> anyhow::Result<Option<Block>> {",
-    '''    /// v17: sign the given dispute payload with this validator's key and
-    /// feed it into the pos mempool, exactly like the equivocation
-    /// detector does when it observes a double vote.
+    '''    /// Sign the given dispute payload with this validator's key and feed
+    /// it into the pos mempool, exactly as the equivocation detector does
+    /// when it observes a double vote.
     pub async fn force_dispute_tx(
         &mut self, payload: TransactionPayload,
     ) -> anyhow::Result<()> {
@@ -522,10 +548,10 @@ ins("crates/cfxcore/core/src/pos/consensus/round_manager.rs",
 ''',
     "pub async fn force_dispute_tx(", "RoundManager::force_dispute_tx")
 
-ins("crates/cfxcore/core/src/consensus/pos_handler.rs",
+register("crates/cfxcore/core/src/consensus/pos_handler.rs",
     "    pub fn trigger_timeout(&self, timeout_type: String) -> anyhow::Result<()> {",
-    '''    /// v17: feed the composed dispute into the pos mempool (the
-    /// equivocation detector's channel).
+    '''    /// Feed the composed dispute into the pos mempool (the equivocation
+    /// detector's channel).
     pub fn force_dispute_tx(
         &self, payload: Vec<TransactionPayload>,
     ) -> anyhow::Result<()> {
@@ -549,7 +575,7 @@ ins("crates/cfxcore/core/src/consensus/pos_handler.rs",
 ''',
     "pub fn force_dispute_tx(", "PosHandler::force_dispute_tx")
 
-ins("crates/rpc/rpc-cfx-api/src/test.rs",
+register("crates/rpc/rpc-cfx-api/src/test.rs",
     '    #[method(name = "posTriggerTimeout")]',
     '''    #[method(name = "posForceDisputeTx")]
     fn pos_force_dispute_tx(
@@ -559,7 +585,7 @@ ins("crates/rpc/rpc-cfx-api/src/test.rs",
 ''',
     "posForceDisputeTx", "TestRpc trait")
 
-ins("crates/rpc/rpc-cfx-impl/src/common.rs",
+register("crates/rpc/rpc-cfx-impl/src/common.rs",
     "    pub fn pos_trigger_timeout(&self, timeout_type: String) -> RpcResult<()> {",
     '''    pub fn pos_force_dispute_tx(
         &self, payload: Vec<TransactionPayload>,
@@ -576,7 +602,7 @@ ins("crates/rpc/rpc-cfx-impl/src/common.rs",
 ''',
     "pub fn pos_force_dispute_tx(", "rpc common impl")
 
-ins("crates/rpc/rpc-cfx-impl/src/test_handler.rs",
+register("crates/rpc/rpc-cfx-impl/src/test_handler.rs",
     "    fn pos_trigger_timeout(&self, timeout_type: String) -> RpcResult<()> {",
     '''    fn pos_force_dispute_tx(
         &self, payload: Vec<TransactionPayload>,
@@ -587,7 +613,7 @@ ins("crates/rpc/rpc-cfx-impl/src/test_handler.rs",
 ''',
     "fn pos_force_dispute_tx(", "rpc test_handler impl")
 
-ins("crates/rpc/rpc-cfx-impl/src/light/mod.rs",
+register("crates/rpc/rpc-cfx-impl/src/light/mod.rs",
     "    fn pos_trigger_timeout(&self, timeout_type: String) -> RpcResult<()> {",
     '''    fn pos_force_dispute_tx(
         &self, payload: Vec<TransactionPayload>,
@@ -598,16 +624,16 @@ ins("crates/rpc/rpc-cfx-impl/src/light/mod.rs",
 ''',
     "fn pos_force_dispute_tx(", "rpc light impl")
 
-print("      applied: %d   already present: %d" % (len(applied), len(skipped)))
-for a in applied: print("        + " + a)
+print("      registered: %d   already present: %d" % (len(added), len(present)))
+for a in added: print("        + " + a)
 if failed:
-    print("!!! TRANSPORT PATCH FAILURES:")
+    print("!!! TRANSPORT REGISTRATION FAILURES:")
     for f in failed: print("  ! " + f)
     sys.exit(1)
-PATCH_EOF
-[ $? -eq 0 ] || { echo "ERROR: v17 transport patch failed"; exit 1; }
+HOOK_EOF
+[ $? -eq 0 ] || { echo "ERROR: dispute-submission hook failed"; exit 1; }
 
-echo "      Building conflux + pos-genesis-tool (first run recompiles cfxcore/rpc)..."
+echo "      Building conflux + pos-genesis-tool..."
 export CARGO_TARGET_DIR="$ROOT_DIR/build"
 cargo build --release --bin conflux --bin pos-genesis-tool 2>&1 | tail -3
 mkdir -p "$ROOT_DIR/target/release"
@@ -616,10 +642,10 @@ for b in conflux pos-genesis-tool; do
     ln -s "$ROOT_DIR/build/release/$b" "$ROOT_DIR/target/release/$b"
 done
 
-mkdir -p "$ROOT_DIR/tools/leadc_signer/src"
-cat > "$ROOT_DIR/tools/leadc_signer/Cargo.toml" <<'CARGO_EOF'
+mkdir -p "$ROOT_DIR/tools/pos_dispute_signer/src"
+cat > "$ROOT_DIR/tools/pos_dispute_signer/Cargo.toml" <<'CARGO_EOF'
 [package]
-name = "leadc_signer"
+name = "pos_dispute_signer"
 version = "0.1.0"
 edition = "2021"
 
@@ -632,8 +658,8 @@ bcs = "0.1"
 hex = "0.4"
 CARGO_EOF
 
-cat > "$ROOT_DIR/tools/leadc_signer/src/main.rs" <<'SIGNER_EOF'
-//! leadc_signer — one honest Proposal per chain, signed by the validator.
+cat > "$ROOT_DIR/tools/pos_dispute_signer/src/main.rs" <<'SIGNER_EOF'
+//! pos_dispute_signer — one honest Proposal per chain, signed by the validator.
 //!
 //! ROLE SEPARATION
 //!   Signing plays the VALIDATOR: on a local test network the operator owns
@@ -641,13 +667,13 @@ cat > "$ROOT_DIR/tools/leadc_signer/src/main.rs" <<'SIGNER_EOF'
 //!   would. The ATTACK path receives only the two PUBLIC blocks and the
 //!   victim's PUBLIC registry keys; it never signs as the victim.
 //!
-//! `sign()` lives on SigningKey, NOT PrivateKey, so we never call it on a raw
-//! key. ValidatorSigner::new is pub and not cfg-gated, and
+//! `sign()` lives on SigningKey, not PrivateKey, so it is never called on a
+//! raw key. ValidatorSigner::new is pub and not cfg-gated, and
 //! Block::new_proposal_from_block_data is the exact path Phase 1 exercises.
 //!
-//!   leadc_signer addr <bls_pub> <vrf_pub>
-//!   leadc_signer sign <bls_pub> <vrf_pub> <epoch> <round>
-//!                     <tipA_hex> <roundA> <tipB_hex> <roundB> <key_or_candidate>...
+//!   pos_dispute_signer addr <bls_pub> <vrf_pub>
+//!   pos_dispute_signer sign <bls_pub> <vrf_pub> <epoch> <round>
+//!                           <tipA_hex> <roundA> <tipB_hex> <roundB> <key_file>...
 use consensus_types::{
     block::Block, block_data::BlockData, quorum_cert::QuorumCert, vote_data::VoteData,
 };
@@ -675,7 +701,7 @@ fn addr_hex(a: diem_types::account_address::AccountAddress) -> String {
     h
 }
 
-/// A quorum certificate over a REAL consensus tip of one network.
+/// A quorum certificate over a REAL certified tip of one network.
 fn tip_qc(epoch: u64, round: u64, tip_hex: &str) -> QuorumCert {
     let raw = hex::decode(strip(tip_hex)).expect("tip hex");
     let mut b = [0u8; 32];
@@ -692,7 +718,7 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 4 {
         eprintln!("Usage:\n{} addr <bls> <vrf>\n{} sign <bls> <vrf> <epoch> <round> \
-                   <tipA> <roundA> <tipB> <roundB> <key>...", a[0], a[0]);
+                   <tipA> <roundA> <tipB> <roundB> <key_file>...", a[0], a[0]);
         std::process::exit(1);
     }
     let bls = ConsensusPublicKey::from_encoded_string(&strip(&a[2])).expect("bls pub");
@@ -703,7 +729,7 @@ fn main() {
         return;
     }
     if a[1] != "sign" || a.len() < 11 {
-        eprintln!("sign needs <epoch> <round> <tipA> <roundA> <tipB> <roundB> <key>...");
+        eprintln!("sign needs <epoch> <round> <tipA> <roundA> <tipB> <roundB> <key_file>...");
         std::process::exit(1);
     }
     let epoch: u64   = a[4].parse().expect("epoch");
@@ -711,16 +737,15 @@ fn main() {
     let round_a: u64 = a[7].parse().expect("roundA");
     let round_b: u64 = a[9].parse().expect("roundB");
 
-    // Locate the validator key by VERIFICATION, never by field name. A wrong
-    // candidate can never produce a signature that passes the verifier.
+    // pos_private_key_path is an ENCRYPTED PKCS#8 document written by
+    // save_pri_key: bcs((BLS sk, VRF sk)) -> PrivateKeyInfo -> encrypt -> DER.
+    // The password is empty in test/dev mode (client/src/common/mod.rs), so
+    // the node's OWN loader opens it. Every candidate is verified against the
+    // registered public key, so a wrong key can never yield a bad signature.
     let mut found = None;
     let mut tried = 0usize;
     for c in &a[10..] {
         tried += 1;
-        // pos_private_key_path is an ENCRYPTED PKCS#8 DER document:
-        //   save_pri_key = bcs(tuple) -> PrivateKeyInfo -> encrypt(passwd) -> DER
-        // Password is EMPTY in test/dev mode (client/src/common/mod.rs).
-        // Use the node's OWN loader -- no byte scanning, no format guessing.
         if std::path::Path::new(c).is_file() {
             if let Ok(p) = diem_crypto::key_file::load_pri_key::<
                 _, (ConsensusPrivateKey, ConsensusVRFPrivateKey)>(c, []) {
@@ -731,7 +756,7 @@ fn main() {
                 if sk.public_key() == bls { found = Some(sk); break; }
             }
         }
-        // Legacy fallbacks: raw hex of a BCS/JSON tuple, or a bare scalar.
+        // Also accept an unencrypted BCS encoding of the same tuple.
         if let Ok(raw) = hex::decode(strip(c)) {
             if let Ok((sk, _v)) = bcs::from_bytes::<
                 (ConsensusPrivateKey, ConsensusVRFPrivateKey)>(&raw) {
@@ -758,8 +783,8 @@ fn main() {
     // AccountAddress::random(), which would fail the author == accused check.
     let signer = ValidatorSigner::new(addr, sk, None);
 
-    // Same author/epoch/round/timestamp/payload. ONLY the certified parent tip
-    // differs -- each network's REAL tip, read over RPC.
+    // Same author, epoch, round, timestamp and payload. ONLY the certified
+    // parent tip differs -- each network's REAL tip, read over RPC.
     let bd_a = BlockData::new_proposal(Vec::new(), addr, round, 1,
         tip_qc(epoch, round_a, &a[6]));
     let bd_b = BlockData::new_proposal(Vec::new(), addr, round, 1,
@@ -789,13 +814,14 @@ fn main() {
 }
 SIGNER_EOF
 
-( cd "$ROOT_DIR/tools/leadc_signer" && cargo build --release 2>&1 ) > "$OUT/signer-build.txt" 2>&1
-SIGNER="$ROOT_DIR/build/release/leadc_signer"
+( cd "$ROOT_DIR/tools/pos_dispute_signer" && cargo build --release 2>&1 ) \
+  > "$OUT/signer-build.txt" 2>&1
+SIGNER="$ROOT_DIR/build/release/pos_dispute_signer"
 if [ ! -x "$SIGNER" ]; then
   echo "SIGNER BUILD FAILED:"; grep -E '^error' -A10 "$OUT/signer-build.txt" | head -40
   echo "Phase 1 remains the authoritative proof: $OUT/phase1.txt"; exit 1
 fi
-export LEADC_SIGNER="$SIGNER"
+export POS_DISPUTE_SIGNER="$SIGNER"
 echo "      signer: $SIGNER"
 
 if [ ! -d .venv ]; then
@@ -810,127 +836,67 @@ fi
 export PYTHONPATH="$ROOT_DIR/integration_tests/tests:$ROOT_DIR:${PYTHONPATH:-}"
 
 # ---------------------------------------------------------------------------
-# [5/8] Suite — v17e delivery BAKED IN. No sidecar, no post-hoc patching.
+# [5/8] Two-localnet suite
 # ---------------------------------------------------------------------------
-echo "[5/8] Writing the two-localnet suite (v17e delivery baked in)..."
+echo "[5/8] Writing the two-localnet suite..."
 mkdir -p "$ROOT_DIR/integration_tests/tests"
-rm -f "$ROOT_DIR/integration_tests/tests/leadc_common.py"
 
-cat > "$ROOT_DIR/integration_tests/tests/leadc_common.py" <<'PY'
+cat > "$ROOT_DIR/integration_tests/tests/pos_dispute_common.py" <<'PY'
 """
-Shared helpers for the LEAD C two-localnet PoC.
+Shared helpers for the cross-chain dispute proof.
 
 THREAT MODEL
-  A validator operator reuses its PoS key on chain A and chain B. On each
-  chain it is an honest proposer: exactly ONE Proposal per (epoch, round).
-  The attacker holds NO victim key material. It composes two PUBLIC blocks
-  -- one from each chain -- and submits one Dispute transaction on chain B.
-  The victim equivocates on NEITHER chain.
+  A validator operator reuses one PoS key on two chains. On each chain the
+  validator is an honest proposer: exactly one Proposal per (epoch, round).
+  The attacker holds no victim key material. It reads one public proposal
+  from each chain, composes them into a single Dispute, and submits it on
+  chain B. The victim equivocates on neither chain.
 
-WHY NOT HARVEST RAW BCS
-  pos_getBlockByHash exists and DOES respond, but it returns decomposed JSON
-  (hash/parentHash/epoch/round/timestamp/pivotDecision/miner/signatures).
-  pivotDecision is a PROJECTION of the payload, not the full
-  Vec<SignedTransaction>, so byte-exact BCS cannot be reconstructed: id()
-  would not match and the proposer signature would not verify. We therefore
-  use the REAL tip hash+round it reports, and sign the proposals with the
-  validator's own local genesis key.
+ROLE SEPARATION
+  Proposal signing plays the VALIDATOR: the harness controls the local test
+  genesis, so it signs exactly as that validator's node would. The ATTACK
+  path receives only the two public blocks and the victim's public registry
+  keys.
+
+EVIDENCE PROVENANCE
+  pos_getBlockByHash returns decomposed JSON, not BCS: pivotDecision is a
+  projection of the payload rather than the full Vec<SignedTransaction>, so
+  byte-exact reconstruction is impossible. Each network's REAL certified tip
+  (hash and round) is therefore taken from RPC and the parent quorum
+  certificate is built over it. Nothing else differs between the proposals.
 """
-import os, re, json, base64, subprocess, time
+import os
+import json
+import subprocess
+import time
 
 MAX_ATTEMPTS = 70
-STATE = os.path.join(os.environ["ROOT_DIR"], "poc-output-leadc")
-SIGNER = os.environ["LEADC_SIGNER"]
-HEXC = set("0123456789abcdefABCDEF")
+STATE = os.path.join(os.environ["ROOT_DIR"], "poc-output")
+SIGNER = os.environ["POS_DISPUTE_SIGNER"]
 
 
-def net_info(tmp):
+def genesis_validators(tmp):
     raw = json.load(open(os.path.join(tmp, "initial_nodes.json")))
     return raw["initial_nodes"] if isinstance(raw, dict) else raw
 
 
-def keyset(infos):
+def validator_keyset(infos):
     return sorted(i["bls_key"].replace("0x", "").lower() for i in infos)
 
 
-def tail(path, n=4_000_000):
+def read_tail(path, n=8_000_000):
     try:
         with open(path, "rb") as f:
-            f.seek(0, 2); sz = f.tell(); f.seek(max(0, sz - n))
+            f.seek(0, 2); size = f.tell(); f.seek(max(0, size - n))
             return f.read().decode("utf-8", "ignore")
     except Exception:
         return ""
 
 
-def norm_epoch(raw):
-    """pos_status() returns HEX quantities ("0x2"). The Rust signer parses a
-    plain decimal u64; "0x2" panics it with ParseIntError{InvalidDigit}.
-    Normalize to a plain int first -- this is the v17e fix."""
-    s = str(raw)
-    return int(s, 16) if s.startswith("0x") else int(s)
-
-
-def key_candidates(tmp, i):
-    """The node's OWN key file FIRST (Rust loads it with the node's own
-    loader), then legacy hex/base64/byte-array candidates as fallback.
-    Every candidate is VERIFIED against the registered BLS public key by
-    the Rust signer, so over-collecting can never yield a bad signature."""
-    out, seen = [], set()
-
-    def add(s):
-        s = s.strip()
-        if s.startswith("0x"): s = s[2:]
-        if 32 <= len(s) <= 400 and len(s) % 2 == 0 and set(s) <= HEXC and s not in seen:
-            seen.add(s); out.append(s)
-
-    def walk(o):
-        if isinstance(o, dict):
-            for v in o.values(): walk(v)
-        elif isinstance(o, list):
-            if o and all(isinstance(x, int) and 0 <= x <= 255 for x in o):
-                add(bytes(o).hex())
-            for v in o: walk(v)
-        elif isinstance(o, str):
-            add(o)
-            try:
-                b = base64.b64decode(o, validate=True)
-                if len(b) in (32, 48, 64, 96): add(b.hex())
-            except Exception:
-                pass
-            for h in re.findall(r"[0-9a-fA-F]{64,192}", o): add(h)
-
-    for rel in (f"node{i}/pos_db/secure_storage.json",
-                f"node{i}/blockchain_data/net_config/pos_key",
-                f"node{i}/validator_full_node.yaml"):
-        p = os.path.join(tmp, rel)
-        if not os.path.isfile(p): continue
-        t = open(p, errors="ignore").read()
-        try: walk(json.loads(t))
-        except Exception: walk(t)
-
-    for rel in (f"private_keys/{i}",
-                f"node{i}/blockchain_data/net_config/pos_key"):
-        p = os.path.join(tmp, rel)
-        if not os.path.isfile(p): continue
-        b = open(p, "rb").read()
-        add(b.hex())
-        for off in range(0, max(0, len(b) - 31)):
-            w = b[off:off + 32].hex()
-            add(w); add("20" + w)
-
-    # The node's OWN key file paths -- tried FIRST by the Rust loader.
-    for rel in (f"node{i}/blockchain_data/net_config/pos_key",
-                f"private_keys/{i}"):
-        p = os.path.join(tmp, rel)
-        if os.path.isfile(p) and p not in out:
-            out.insert(0, p)
-    return out
-
-
-def real_tips(client, node):
-    """REAL consensus tips of THIS network: {round: hash}, read from a
-    RUNNING node. pos_get_consensus_blocks gives hash+round;
-    pos_getBlockByHash confirms them."""
+def consensus_tips(client, node):
+    """Real certified tips of THIS network: {round: hash}, read from a
+    running node. pos_getConsensusBlocks reports hash+round;
+    pos_getBlockByHash confirms each one."""
     pairs = []
     try:
         for x in client.pos_get_consensus_blocks() or []:
@@ -939,12 +905,13 @@ def real_tips(client, node):
     except Exception:
         pass
     out = {}
-    f = getattr(node, "pos_getBlockByHash", None)
+    fetch = getattr(node, "pos_getBlockByHash", None)
     for r, h in pairs:
-        if f is None:
-            out[r] = h; continue
+        if fetch is None:
+            out[r] = h
+            continue
         try:
-            b = f(h)
+            b = fetch(h)
             if isinstance(b, dict) and "hash" in b:
                 out[int(b.get("round", hex(r)), 16)] = b["hash"]
             else:
@@ -954,14 +921,34 @@ def real_tips(client, node):
     return out
 
 
-def pos_addr(bls, vrf):
+def validator_key_files(tmp, i):
+    """The node's own PoS key files, in the node's own encrypted format.
+
+    pos-genesis-tool writes each validator key with save_pri_key: a BCS
+    (BLS, VRF) tuple wrapped in PKCS#8 and encrypted with an empty password
+    in test mode. The signer opens them with the node's own loader, so no
+    key format is guessed and no byte scanning is involved.
+    """
+    out = []
+    for rel in (f"node{i}/blockchain_data/net_config/pos_key",
+                f"private_keys/{i}"):
+        p = os.path.join(tmp, rel)
+        if os.path.isfile(p):
+            out.append(p)
+    return out
+
+
+def validator_address(bls, vrf):
     r = subprocess.run([SIGNER, "addr", bls, vrf], capture_output=True, text=True)
-    if r.returncode != 0: return None
-    try: return json.loads(r.stdout.strip())["address"]
-    except Exception: return None
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout.strip())["address"]
+    except Exception:
+        return None
 
 
-def compose(v, epoch, prop_round, tip_a, round_a, tip_b, round_b, keys):
+def compose_evidence(v, epoch, prop_round, tip_a, round_a, tip_b, round_b, keys):
     r = subprocess.run(
         [SIGNER, "sign", v["bls_key"], v["vrf_key"], str(epoch), str(prop_round),
          tip_a, str(round_a), tip_b, str(round_b)] + keys,
@@ -972,100 +959,90 @@ def compose(v, epoch, prop_round, tip_a, round_a, tip_b, round_b, keys):
     return json.loads(r.stdout.strip())
 
 
-def qc_frontier(path):
-    """(epoch, round, id) of the highest certified block on this node,
-    parsed from its 'insert_single_quorum_cert' DEBUG lines."""
-    if not path: return None
-    chunk = tail(path, 400_000)
-    best = None
-    for m in re.finditer(
-            r"proposed: BlockInfo \{ epoch: (\d+), round: (\d+), "
-            r"id: HashValue\(([0-9a-fA-F]{64})\)", chunk):
-        best = (int(m.group(1)), int(m.group(2)), m.group(3))
-    return best
+def pos_epoch(client):
+    """pos_status() reports hex quantities ("0x2"). The signer parses a plain
+    decimal u64, so normalize before handing the value over."""
+    s = str(client.pos_status()["epoch"])
+    return int(s, 16) if s.startswith("0x") else int(s)
 
 
-def form_qc(nodes, client, tree_fn, chosen_fn, rounds=10, skip_node=None,
-            poslogs=None):
-    """Observe-only bootstrap. NO forced votes: forcing votes is what
-    manufactured the equivocation that confounded attribution in earlier
-    runs. Just let the committee certify; report the highest QC round."""
-    frontier = None
+def await_consensus(client, rounds=10):
+    """Drive PoW block production until the PoS committee is committing.
+    Terms advance on PoS rounds, which are driven by PoW blocks, so the
+    harness mines empty blocks rather than waiting on wall-clock time."""
+    committed = 0
     for _ in range(rounds):
         client.generate_empty_blocks(2)
         time.sleep(0.5)
-        for i in sorted(poslogs or {}):
-            q = qc_frontier(poslogs[i])
-            if q and (frontier is None or q[1] > frontier):
-                frontier = q[1]
-        if frontier is not None and frontier >= 2:
+        committed = int(client.pos_status()["latestCommitted"], 0)
+        if committed >= 2:
             break
-    return frontier
+    return committed
 
 
-def inject_and_wait(nodes, client, payload_fn, target_avail, tree_fn, live_fn,
-                    chosen_fn, label, poslogs=None, node_addrs=None,
-                    max_attempts=MAX_ATTEMPTS, skip_node=None):
-    """v17e delivery -- the protocol's own dispute channel, ONE shot.
+def submit_dispute(nodes, client, evidence_fn, victim_votes,
+                   skip_node=0, max_attempts=MAX_ATTEMPTS):
+    """Submit ONE composed dispute through the node's own mempool channel.
 
-    The composed cross-chain evidence is signed by ONE injector validator
-    and fed into its pos mempool through the equivocation detector's own
-    channel (test_posForceDisputeTx -> TestCommand::ForceDisputeTx ->
-    tx_sender). Everything downstream is untouched protocol code: the
-    shared mempool validates and gossips the signed dispute, the next
-    natural proposer pulls it into its payload, the committee votes, the
-    block commits, and the executor runs verify_dispute and forfeits the
-    target's available votes.
+    The injector is a registered validator that is NOT the victim's node. It
+    signs the dispute with its own key and hands it to the shared PoS mempool
+    through the same channel the equivocation detector uses. From there every
+    step is unmodified protocol code: admission, gossip, proposal packing,
+    voting, certification, commit, and execution.
 
-    Exactly ONE tx is injected. Re-injecting could double-execute it, and
-    the wide force_propose sweeps of earlier versions manufactured real
-    equivocation that made attribution impossible.
-
-    The victim's node is NEVER the injector (skip_node).
+    Exactly one transaction is submitted. Re-submitting could execute the
+    forfeit twice, and forcing consensus messages would manufacture the very
+    equivocation this proof must show the victim did not commit.
     """
-    injector = next((n for n in nodes
-                     if skip_node is None or n.index != skip_node), None)
-    ok = err = 0
-    injected = {}
+    injector = next(n for n in nodes if n.index != skip_node)
+    submissions = errors = 0
     for attempt in range(max_attempts):
-        if target_avail() == 0:
-            return True, attempt + 1, ok, err, injected
-        if injector is not None and not ok and err < 5:
+        if victim_votes() == 0:
+            return True, attempt + 1, submissions, errors, injector.index
+        if not submissions and errors < 5:
             try:
-                try:
-                    ep = norm_epoch(client.pos_status()["epoch"])
-                except Exception:
-                    ep = 0
-                payload = payload_fn(ep)
-                if payload is None:
-                    err += 1
-                    injected[injector.index] = "err: composer returned None"
+                evidence = evidence_fn(pos_epoch(client))
+                if evidence is None:
+                    errors += 1
                 else:
-                    # The RPC trait declares Vec<TransactionPayload>, so the
-                    # params form is a LIST containing one payload.
-                    injector.test_posForceDisputeTx([payload])
-                    ok += 1
-                    injected[injector.index] = "queued"
-            except Exception as e:
-                err += 1
-                injected[injector.index] = "err: %s" % e
+                    injector.test_posForceDisputeTx([evidence])
+                    submissions += 1
+            except Exception as exc:
+                errors += 1
+                print(f"  submission error: {exc}", flush=True)
         time.sleep(1.5)
-    return False, max_attempts, ok, err, injected
+    return False, max_attempts, submissions, errors, injector.index
+
+
+def node_audit(tmp, index):
+    """Independent per-node audit of the retained consensus log."""
+    text = read_tail(os.path.join(tmp, f"node{index}", "pos.log"))
+    return {
+        "node": index,
+        "disputes_submitted": text.count("force_dispute_tx: dispute submitted"),
+        "equivocations_detected": text.count("Find Equivocate"),
+        "dispute_renderings": sum(1 for l in text.splitlines() if "Dispute" in l),
+    }
 PY
 
-cat > "$ROOT_DIR/integration_tests/tests/test_leadc_net_a.py" <<'PY'
-"""LEAD C — NETWORK A. Independent 4-node localnet. Observation only, no attack."""
-import os, sys, json, pytest
+cat > "$ROOT_DIR/integration_tests/tests/test_pos_dispute_chain_a.py" <<'PY'
+"""CHAIN A — independent 4-node localnet. Observation only, no attack."""
+import os
+import sys
+import json
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from integration_tests.test_framework.framework_templates import DefaultPoSFramework
 from integration_tests.test_framework.util import wait_until, connect_sample_nodes, sync_blocks
 from integration_tests.test_framework.mininode import start_p2p_connection
-from leadc_common import net_info, keyset, key_candidates, real_tips, STATE
+from pos_dispute_common import (genesis_validators, validator_keyset,
+                                validator_key_files, consensus_tips, STATE)
 
 CIP = os.environ.get("POC_CIP173", "0")
 
 
-class NetA(DefaultPoSFramework):
+class ChainA(DefaultPoSFramework):
     def set_test_params(self):
         super().set_test_params()
         self.conf_parameters["pos_cip173_transition_view"] = str(int(CIP))
@@ -1080,65 +1057,74 @@ class NetA(DefaultPoSFramework):
 
 @pytest.fixture(scope="module")
 def framework_class():
-    return NetA
+    return ChainA
 
 
-def test_net_a(network):
+def test_chain_a(network):
     client, nodes = network.client, network.nodes
     tmp = network.options.tmpdir
     os.makedirs(STATE, exist_ok=True)
     print("\n" + "=" * 78 +
-          "\nNETWORK A — 4-node localnet, REAL tips + key material\n" +
+          "\nCHAIN A — 4-node localnet, certified tip + validator key material\n" +
           "=" * 78, flush=True)
     client.generate_empty_blocks(60)
     wait_until(lambda: int(client.pos_status()["epoch"], 0) >= 2, timeout=180)
-    infos = net_info(tmp)
-    t = real_tips(client, nodes[0])
-    assert t, "network A produced no consensus blocks"
-    h = max(t)
-    keys = [key_candidates(tmp, i) for i in range(len(infos))]
-    rec = {
+    infos = genesis_validators(tmp)
+    tips = consensus_tips(client, nodes[0])
+    assert tips, "chain A produced no consensus blocks"
+    height = max(tips)
+    keys = [validator_key_files(tmp, i) for i in range(len(infos))]
+    record = {
         "tmpdir": tmp,
-        "keyset": keyset(infos),
+        "keyset": validator_keyset(infos),
         "validators": [{"bls_key": v["bls_key"], "vrf_key": v["vrf_key"]} for v in infos],
         "keys": keys,
-        "tip_hash": t[h], "tip_round": h,
+        "tip_hash": tips[height], "tip_round": height,
         "epoch": int(client.pos_status()["epoch"], 0),
     }
-    json.dump(rec, open(os.path.join(STATE, "netA.json"), "w"), indent=1)
+    json.dump(record, open(os.path.join(STATE, "chainA.json"), "w"), indent=1)
     print(f"  tmpdir           : {tmp}")
     print(f"  validators       : {len(infos)}")
-    print(f"  epoch            : {rec['epoch']}")
-    print(f"  REAL tip         : round={h} {t[h][:26]}...")
+    print(f"  epoch            : {record['epoch']}")
+    print(f"  certified tip    : round={height} {tips[height][:26]}...")
     print(f"  node0 bls key    : {infos[0]['bls_key'][:32]}...")
-    print(f"  key candidates   : {[len(k) for k in keys]}")
-    if not keys[0]:
-        print("  WARNING: no private-key candidates found for node0.")
-    print("  netA.json written.\n", flush=True)
+    print(f"  validator keys   : {[len(k) for k in keys]}")
+    assert keys[0], "no validator key file found for node0"
+    print("  chainA.json written.\n", flush=True)
 PY
 
-cat > "$ROOT_DIR/integration_tests/tests/test_leadc_net_b.py" <<'PY'
+cat > "$ROOT_DIR/integration_tests/tests/test_pos_dispute_chain_b.py" <<'PY'
 """
-LEAD C — NETWORK B. Second independent 4-node localnet registering the SAME
-validator keys (this framework's genesis is deterministic).
+CHAIN B — second independent 4-node localnet registering the SAME validator
+keys (this framework's genesis is deterministic).
 
-One honest Proposal per network, differing ONLY in each network's REAL tip,
-composed into ONE Dispute and submitted here with CIP-173 ACTIVE, through
-the pos mempool's own channel. The victim's node is never touched.
+One honest Proposal per network, differing ONLY in each network's certified
+tip, composed into ONE Dispute and submitted here with CIP-173 ACTIVE. The
+victim's node is never asked to propose or vote.
 """
-import os, sys, re, json, shutil, time, datetime, pytest
+import os
+import sys
+import json
+import shutil
+import time
+import datetime
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from integration_tests.test_framework.framework_templates import DefaultPoSFramework
 from integration_tests.test_framework.util import wait_until, connect_sample_nodes, sync_blocks
 from integration_tests.test_framework.mininode import start_p2p_connection
-from leadc_common import (net_info, keyset, key_candidates, real_tips, pos_addr,
-                          compose, form_qc, inject_and_wait, tail, STATE)
+from pos_dispute_common import (genesis_validators, validator_keyset,
+                                validator_key_files, consensus_tips,
+                                validator_address, compose_evidence,
+                                await_consensus, submit_dispute, node_audit,
+                                read_tail, STATE)
 
 CIP = os.environ.get("POC_CIP173", "0")
-A = json.load(open(os.path.join(STATE, "netA.json")))
+A = json.load(open(os.path.join(STATE, "chainA.json")))
 
 
-class NetB(DefaultPoSFramework):
+class ChainB(DefaultPoSFramework):
     def set_test_params(self):
         super().set_test_params()
         self.conf_parameters["pos_cip173_transition_view"] = str(int(CIP))
@@ -1153,46 +1139,41 @@ class NetB(DefaultPoSFramework):
 
 @pytest.fixture(scope="module")
 def framework_class():
-    return NetB
+    return ChainB
 
 
-def test_net_b(network):
+def test_chain_b(network):
     client, nodes = network.client, network.nodes
     node0 = nodes[0]
     tmp = network.options.tmpdir
-    poslog = os.path.join(tmp, "node0", "pos.log")
     os.makedirs(STATE, exist_ok=True)
 
     def banner(s):
         print("\n" + "=" * 78 + f"\n{s}\n" + "=" * 78, flush=True)
 
-    def acct(a): return client.pos_get_account(a)["status"]
-    def avail(a): return int(acct(a)["availableVotes"], 0)
-    def committee(): return node0.pos_getCommittee()["currentCommittee"]
-    def tree(): return real_tips(client, node0)
+    def account(a):
+        return client.pos_get_account(a)["status"]
 
-    def live():
-        h = re.findall(r'"round"\s*:\s*(\d+)', tail(poslog, 300_000))
-        return int(h[-1]) if h else None
+    def votes(a):
+        return int(account(a)["availableVotes"], 0)
 
-    def counts():
-        """Line-based counters. NOTE: DisputePayload renders across MANY
-        lines, so these are indicative only. The ground truth is the
-        victim's availableVotes plus the equivocation count below."""
-        ls = tail(poslog).splitlines()
-        return (sum(1 for l in ls if "Dispute" in l and "process_test_command" in l),
-                sum(1 for l in ls if "Dispute" in l and "process_test_command" not in l))
+    def committee():
+        return node0.pos_getCommittee()["currentCommittee"]
+
+    def tips():
+        return consensus_tips(client, node0)
 
     def copy_logs(tag=""):
         for i in range(len(nodes)):
-            s = os.path.join(tmp, f"node{i}", "pos.log")
-            if os.path.exists(s):
-                shutil.copyfile(s, os.path.join(STATE, f"netB-node{i}-pos{tag}.log"))
+            src = os.path.join(tmp, f"node{i}", "pos.log")
+            if os.path.exists(src):
+                shutil.copyfile(src, os.path.join(STATE, f"chainB-node{i}-pos{tag}.log"))
 
     def blocked(reason, **kw):
         banner("PHASE 2 BLOCKED")
         print(f"  reason: {reason}")
-        for k, v in kw.items(): print(f"  {k}: {v}")
+        for k, v in kw.items():
+            print(f"  {k}: {v}")
         print("  Phase 1 (two independent PosState chains) remains the")
         print("  authoritative proof. NOT a pass, NOT a failure.")
         json.dump({"blocked": reason, **kw},
@@ -1200,153 +1181,131 @@ def test_net_b(network):
         copy_logs("-blocked")
         pytest.skip(f"PHASE 2 BLOCKED: {reason}")
 
-    banner(f"NETWORK B — LEAD C  |  CIP-173 view={CIP}, CIP-156 view={CIP} (BOTH ACTIVE)")
+    banner(f"CHAIN B  |  CIP-173 view={CIP}, CIP-156 view={CIP} (BOTH ACTIVE)")
     print(f"  attack start UTC: {datetime.datetime.utcnow().isoformat()}")
     client.generate_empty_blocks(60)
     wait_until(lambda: int(client.pos_status()["epoch"], 0) >= 2, timeout=180)
 
-    infos = net_info(tmp)
-    if keyset(infos) != A["keyset"]:
+    infos = genesis_validators(tmp)
+    if validator_keyset(infos) != A["keyset"]:
         return blocked("validator-keys-differ",
                        note="key reuse is the precondition of the finding",
-                       netA=A["keyset"][:1], netB=keyset(infos)[:1])
+                       chainA=A["keyset"][:1], chainB=validator_keyset(infos)[:1])
     print("  genesis keys IDENTICAL across both networks (operator key reuse).")
 
-    keys = [A["keys"][i] + key_candidates(tmp, i) if i < len(A["keys"])
-            else key_candidates(tmp, i) for i in range(len(infos))]
-    print(f"  key candidates   : {[len(k) for k in keys]}")
+    keys = [A["keys"][i] + validator_key_files(tmp, i) if i < len(A["keys"])
+            else validator_key_files(tmp, i) for i in range(len(infos))]
+    print(f"  validator keys   : {[len(k) for k in keys]}")
     if not keys[0]:
-        return blocked("no-key-material",
-                       searched="pos_db/secure_storage.json, net_config/pos_key")
+        return blocked("no-key-material", searched="net_config/pos_key, private_keys/<i>")
 
-    tb = tree(); _dl = time.time() + 120
-    while not tb and time.time() < _dl:
-        client.generate_empty_blocks(10); time.sleep(2); tb = tree()
+    tb = tips()
+    deadline = time.time() + 120
+    while not tb and time.time() < deadline:
+        client.generate_empty_blocks(10); time.sleep(2); tb = tips()
     if not tb:
-        return blocked("netB-no-consensus-blocks")
+        return blocked("chainB-no-consensus-blocks")
 
-    hb = max(tb)
+    height = max(tb)
     epoch = int(client.pos_status()["epoch"], 0)
-    prop_round = max(hb, A["tip_round"]) + 1
+    prop_round = max(height, A["tip_round"]) + 1
 
-    def mk(i, ep):
-        return compose(infos[i], ep, prop_round,
-                       A["tip_hash"], A["tip_round"], tb[hb], hb, keys[i])
+    def evidence_for(i, ep):
+        return compose_evidence(infos[i], ep, prop_round,
+                                A["tip_hash"], A["tip_round"],
+                                tb[height], height, keys[i])
 
-    g = mk(0, epoch)
+    g = evidence_for(0, epoch)
     if g is None:
         return blocked("key-match-failed", candidates=len(keys[0]),
-                       hint="key material present but not loadable as ConsensusPrivateKey")
-    victim, ctrl = g["address"], g["control_payload"]
+                       hint="key file present but does not derive the registered BLS key")
+    victim, control = g["address"], g["control_payload"]
 
-    banner("EVIDENCE — one honest Proposal per network, REAL tips")
+    banner("EVIDENCE — one honest Proposal per network, real certified tips")
     print(f"  victim           : {victim}")
-    print(f"  network A tip    : round={A['tip_round']} {A['tip_hash'][:26]}...")
-    print(f"  network B tip    : round={hb} {tb[hb][:26]}...")
+    print(f"  chain A tip      : round={A['tip_round']} {A['tip_hash'][:26]}...")
+    print(f"  chain B tip      : round={height} {tb[height][:26]}...")
     print(f"  chain A block id : {g['block_a']}")
     print(f"  chain B block id : {g['block_b']}")
     print(f"  epoch / round    : {g['epoch']} / {g['round']}")
     print("  signatures       : genuine, by the victim, one per chain")
     print("  attacker key material used: NONE (compose + submit only)")
 
-    addrs = [victim]
+    addresses = [victim]
     for i in range(1, len(infos)):
-        a = pos_addr(infos[i]["bls_key"], infos[i]["vrf_key"])
-        if a and a != victim: addrs.append(a)
+        a = validator_address(infos[i]["bls_key"], infos[i]["vrf_key"])
+        if a and a != victim:
+            addresses.append(a)
 
-    banner("BEFORE EXPLOIT — network B")
+    banner("BEFORE EXPLOIT — chain B")
     before = {}
-    for a in addrs:
-        try:
-            before[a] = avail(a)
-            tag = "   <-- VICTIM" if a == victim else ""
-            print(f"  {a[:20]}.. availableVotes={before[a]}{tag}")
-        except Exception as e:
-            print(f"  {a[:20]}.. unreadable: {e}")
+    for a in addresses:
+        before[a] = votes(a)
+        tag = "   <-- VICTIM" if a == victim else ""
+        print(f"  {a[:20]}.. availableVotes={before[a]}{tag}")
     cb = committee()
-    print(f"  committee members={len(cb['nodes'])} total_power={int(cb['totalVotingPower'],0)}")
-    v_before = avail(victim)
-    assert v_before > 0
+    print(f"  committee members={len(cb['nodes'])} total_power={int(cb['totalVotingPower'], 0)}")
+    assert before[victim] > 0
 
     banner("ATTACK — one ordinary Dispute transaction, CIP-173 ACTIVE")
-    poslogs = {i: os.path.join(tmp, f"node{i}", "pos.log") for i in range(len(nodes))}
-    frontier = form_qc(nodes, client, tree, None, skip_node=0, poslogs=poslogs)
-    print(f"  QC bootstrap: certified frontier={frontier} tree_rounds={sorted(tree())}",
-          flush=True)
+    committed = await_consensus(client)
+    print(f"  committee committing: latestCommitted={committed} "
+          f"tree_rounds={sorted(tips())}", flush=True)
 
-    landed, att, ok, err, injected = inject_and_wait(
-        nodes, client, lambda ep: (mk(0, ep) or {}).get("payload"),
-        lambda: avail(victim), tree, live, None, "netB",
-        poslogs=poslogs, skip_node=0)
+    landed, attempts, submissions, errors, injector = submit_dispute(
+        client=client, nodes=nodes,
+        evidence_fn=lambda ep: (evidence_for(0, ep) or {}).get("payload"),
+        victim_votes=lambda: votes(victim), skip_node=0)
 
-    ing, blk = counts()
-    noqc = tail(poslog).count("no QC for parent")
-    print(f"\ninject OK={ok} ERR={err} attempts={att}")
-    print(f"  injector nodes used={len(injected)}  {injected}")
-    print(f"  dispute_ingress={ing} dispute_in_block={blk}  'no QC for parent'={noqc}")
-    print("  NOTE: the two counters above are line-based and DisputePayload")
-    print("        renders multi-line. Ground truth = availableVotes + the")
-    print("        equivocation count below.")
+    print(f"\n  injector node    : {injector} (never the victim's node)")
+    print(f"  submissions      : {submissions}")
+    print(f"  errors           : {errors}")
+    print(f"  attempts         : {attempts}")
 
     if not landed:
         copy_logs("-noland")
-        for i in sorted(poslogs):
-            errs = [l for l in tail(poslogs[i], 300_000).splitlines() if " ERROR " in l]
+        for i in range(len(nodes)):
+            errs = [l for l in read_tail(os.path.join(tmp, f"node{i}", "pos.log"),
+                                         300_000).splitlines() if " ERROR " in l]
             if errs:
                 print(f"  node{i} last ERROR: {errs[-1][-200:]}")
         assert False, "composed cross-chain dispute never committed — see logs"
 
-    banner("AFTER EXPLOIT — network B")
-    print(f"  victim availableVotes : {v_before} -> {avail(victim)}")
-    assert avail(victim) == 0
+    banner("AFTER EXPLOIT — chain B")
+    print(f"  victim availableVotes : {before[victim]} -> {votes(victim)}")
+    assert votes(victim) == 0
 
-    # ATTRIBUTION GATE. The victim's node was never the injector and never
-    # forced to propose or vote, so it cannot have equivocated. Verify that
-    # across ALL node logs. availableVotes == 0 is reachable only via
-    # forfeit() <- Dispute execution; protocol-generated disputes require
-    # equivocation. Zero equivocation => the forfeit is OUR payload.
-    _v = victim.replace("0x", "").upper()
-    _eq = 0
-    for _i in range(len(nodes)):
-        _p = os.path.join(tmp, f"node{_i}", "pos.log")
-        for _l in tail(_p, 8_000_000).splitlines():
-            if "Find Equivocate" in _l and _v in _l:
-                _eq += 1
-    print(f"  victim equivocation detections (all nodes) = {_eq}")
-    assert _eq == 0, ("victim equivocated -- harness-induced; our payload is "
-                      "NOT proven to be the cause of the forfeit")
+    # ATTRIBUTION. availableVotes == 0 is reachable only via forfeit(), which
+    # only Dispute execution calls. Protocol-generated disputes require
+    # equivocation. Zero equivocation across every node, plus exactly one
+    # submitted dispute, proves the forfeit came from OUR composed payload.
+    audit = [node_audit(tmp, i) for i in range(len(nodes))]
+    total_equivocation = sum(r["equivocations_detected"] for r in audit)
+    total_submissions = sum(r["disputes_submitted"] for r in audit)
+    print(f"  equivocations detected (all {len(nodes)} nodes) = {total_equivocation}")
+    assert total_equivocation == 0, (
+        "equivocation detected — harness-induced; our payload is NOT proven "
+        "to be the cause of the forfeit")
+    assert total_submissions == 1, f"expected exactly ONE submitted dispute, saw {total_submissions}"
     print("  >>> ATTRIBUTION CLEAN: the victim never equivocated on this chain.")
 
-    # Independent per-node forensics, saved as an artifact.
-    forensics = []
-    for i in range(len(nodes)):
-        p = os.path.join(tmp, f"node{i}", "pos.log")
-        d = tail(p, 8_000_000)
-        row = {
-            "node": i,
-            "dispute_submitted": d.count("force_dispute_tx: dispute submitted"),
-            "equivocate": d.count("Find Equivocate"),
-            "dispute_lines": sum(1 for l in d.splitlines() if "Dispute" in l),
-        }
-        forensics.append(row)
-        print(f"  node{i}: dispute_submitted={row['dispute_submitted']} "
-              f"equivocate={row['equivocate']} dispute_lines={row['dispute_lines']}")
-    json.dump(forensics, open(os.path.join(STATE, "netB-forensics.json"), "w"), indent=1)
-    assert sum(r["equivocate"] for r in forensics) == 0, \
-        "protocol equivocation detected somewhere — attribution not clean"
-    assert sum(r["dispute_submitted"] for r in forensics) == 1, \
-        "expected exactly ONE injected dispute"
+    for row in audit:
+        print(f"  node{row['node']}: disputes_submitted={row['disputes_submitted']} "
+              f"equivocations={row['equivocations_detected']} "
+              f"dispute_renderings={row['dispute_renderings']}")
+    json.dump(audit, open(os.path.join(STATE, "chainB-audit.json"), "w"), indent=1)
 
     collateral = []
     for a, n in before.items():
-        if a == victim: continue
-        now = avail(a)
+        if a == victim:
+            continue
+        now = votes(a)
         tag = ""
         if now != n:
             collateral.append(a); tag = "   <-- COLLATERAL"
         print(f"  {a[:20]}.. {n} -> {now}{tag}")
-    assert not collateral, f"collateral change on {collateral} — re-run"
-    print("  >>> ALL THREE OTHERS UNCHANGED — clean single-victim attribution.")
+    assert not collateral, f"collateral change on {collateral}"
+    print("  >>> ALL OTHER VALIDATORS UNCHANGED — clean single-victim attribution.")
 
     print("\n>>> ACCEPTED with CIP-173 ACTIVE.")
     print("  >>> The victim signed ONE proposal per round on EACH network.")
@@ -1354,15 +1313,17 @@ def test_net_b(network):
 
     banner("IMPACT — victim excluded from the next-term committee")
     ep0 = int(client.pos_status()["epoch"], 0)
-    advanced = False; dl = time.time() + 300
-    while time.time() < dl:
+    advanced = False
+    deadline = time.time() + 300
+    while time.time() < deadline:
         client.generate_empty_blocks(20); time.sleep(2)
         if int(client.pos_status()["epoch"], 0) > ep0:
-            advanced = True; break
+            advanced = True
+            break
     assert advanced, "PoS term did not advance within 300s"
     ca = committee()
-    print(f"  epoch {ep0} -> {int(client.pos_status()['epoch'],0)}")
-    print(f"  committee members={len(ca['nodes'])} total_power={int(ca['totalVotingPower'],0)}")
+    print(f"  epoch {ep0} -> {int(client.pos_status()['epoch'], 0)}")
+    print(f"  committee members={len(ca['nodes'])} total_power={int(ca['totalVotingPower'], 0)}")
     present = victim.replace("0x", "").lower() in json.dumps(ca).lower()
     print(f"  victim present in committee: {present}")
     assert not present, "victim re-elected despite the dispute"
@@ -1370,10 +1331,12 @@ def test_net_b(network):
 
     banner("NEGATIVE CONTROL — single-chain pair (identical block ids)")
     try:
-        by = tree(); h = max(by)
+        by = tips(); h = max(by)
         for n in nodes:
-            try: n.test_posForcePropose(hex(h + 1), by[h], [ctrl])
-            except Exception: pass
+            try:
+                n.test_posForcePropose(hex(h + 1), by[h], [control])
+            except Exception:
+                pass
         client.generate_empty_blocks(20); time.sleep(3)
         print("  submitted; rejection asserted deterministically in Phase 1")
     except Exception as e:
@@ -1382,34 +1345,32 @@ def test_net_b(network):
     copy_logs()
     json.dump({"passed": True, "epoch": g["epoch"], "round": g["round"],
                "block_a": g["block_a"], "block_b": g["block_b"],
-               "netA_tip": A["tip_hash"], "netB_tip": tb[hb],
-               "injected": ok, "victim_equivocations": _eq,
-               "forensics": forensics},
+               "chainA_tip": A["tip_hash"], "chainB_tip": tb[height],
+               "submissions": total_submissions,
+               "equivocations": total_equivocation, "audit": audit},
               open(os.path.join(STATE, "phase2-status.json"), "w"))
 
     banner("RESULT")
     print("  TWO independent 4-node localnets, SAME validator keys (verified).")
-    print("  Evidence built from each network's REAL consensus tip.")
-    print("  ONE dispute injected via the pos mempool's own channel.")
+    print("  Evidence built from each network's real certified tip.")
+    print("  ONE dispute submitted through the pos mempool's own channel.")
     print("  ZERO equivocation on all four nodes; victim node never touched.")
-    print("  Victim availableVotes 2000 -> 0; other three unchanged.")
+    print(f"  Victim availableVotes {before[victim]} -> 0; others unchanged.")
     print("  Victim excluded from the next-term committee.")
     print("  Full fund-lock cycle and halt escalation proven in Phase 1.")
-    print("  RESULT: LEAD C CONFIRMED ON TWO LIVE NETWORKS\n", flush=True)
+    print("  RESULT: CONFIRMED ON TWO LIVE NETWORKS\n", flush=True)
 PY
 
 python -c "from integration_tests.test_framework.util import wait_until, connect_sample_nodes, sync_blocks" \
   || { echo "ERROR: framework imports unavailable"; exit 1; }
-python -c "import sys; sys.path.insert(0,'$ROOT_DIR/integration_tests/tests'); import leadc_common" \
-  || { echo "ERROR: leadc_common not importable"; exit 1; }
-python -c "import sys; sys.path.insert(0,'$ROOT_DIR/integration_tests/tests'); import leadc_common as m; assert hasattr(m,'inject_and_wait')" \
-  || { echo "ERROR: inject_and_wait missing"; exit 1; }
-echo "      suite written (v17e delivery baked in, self-checks passed)"
+python -c "import sys; sys.path.insert(0,'$ROOT_DIR/integration_tests/tests'); import pos_dispute_common as m; assert hasattr(m,'submit_dispute')" \
+  || { echo "ERROR: suite module not importable"; exit 1; }
+echo "      suite written (self-checks passed)"
 
 # ---------------------------------------------------------------------------
-# [6/8] + [7/8] Run network A, then network B
+# [6/8] + [7/8] Run chain A, then chain B
 # ---------------------------------------------------------------------------
-run_net() {
+run_stage() {
   local label="$1" test="$2" tries="$3" i log rc
   for i in $(seq 1 "$tries"); do
     log="$OUT/$label-attempt-$i.txt"
@@ -1420,7 +1381,7 @@ run_net() {
       --tb=short --conflux-nocleanup > "$log" 2>&1
     rc=$?
     set -e
-    grep -E "NETWORK|REAL tip|key candidates|genesis keys|EVIDENCE|chain A block|chain B block|BEFORE|AFTER|QC bootstrap|inject OK=|dispute_ingress=|no QC for parent|availableVotes|equivocation|dispute_submitted|committee|present in committee|IMPACT|ATTRIBUTION|BLOCKED|reason:|RESULT|AssertionError|ModuleNotFoundError|NameError|^error" \
+    grep -E "CHAIN|certified tip|validator keys|genesis keys|EVIDENCE|chain A block|chain B block|BEFORE|AFTER|injector node|submissions|attempts|availableVotes|equivocations|disputes_submitted|committee|present in committee|IMPACT|ATTRIBUTION|BLOCKED|reason:|RESULT|AssertionError|ModuleNotFoundError|NameError|^error" \
       "$log" | sed 's/^/    /' || true
     if [ "$rc" -eq 0 ]; then
       if grep -q "PHASE 2 BLOCKED" "$log"; then
@@ -1434,14 +1395,14 @@ run_net() {
   return 1
 }
 
-echo "[6/8] NETWORK A (real tips + key material)..."
-A_OK=0; run_net "netA" "test_leadc_net_a.py" "$POC_TRIES" && A_OK=1 || true
+echo "[6/8] CHAIN A (certified tip + validator key material)..."
+A_OK=0; run_stage "chainA" "test_pos_dispute_chain_a.py" "$POC_TRIES" && A_OK=1 || true
 B_OK=0
 if [ "$A_OK" -eq 1 ]; then
-  echo ""; echo "[7/8] NETWORK B (compose + inject + impact)..."
-  run_net "netB" "test_leadc_net_b.py" "$POC_TRIES" && B_OK=1 || true
+  echo ""; echo "[7/8] CHAIN B (compose + submit + impact)..."
+  run_stage "chainB" "test_pos_dispute_chain_b.py" "$POC_TRIES" && B_OK=1 || true
 else
-  echo "[7/8] NETWORK B skipped: network A did not complete"
+  echo "[7/8] CHAIN B skipped: chain A did not complete"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1452,15 +1413,15 @@ echo "=================================================================="
 echo " FINAL VERDICT"
 echo "=================================================================="
 echo " Phase 1  two PosState chains (authoritative) : $([ $P1 -eq 0 ] && echo PASS || echo FAIL)"
-echo " Phase 2  network A (4-node localnet)         : $([ $A_OK -eq 1 ] && echo PASS || echo FAIL)"
-echo -n " Phase 2  network B (4-node localnet)         : "
+echo " Phase 2  chain A (4-node localnet)           : $([ $A_OK -eq 1 ] && echo PASS || echo FAIL)"
+echo -n " Phase 2  chain B (4-node localnet)           : "
 if [ "$B_OK" -eq 1 ]; then echo "PASS"
 elif [ -f "$OUT/phase2-status.json" ]; then echo "BLOCKED"; cat "$OUT/phase2-status.json"
 else echo "see logs"; fi
 echo ""
 echo "   $OUT/phase1.txt"
 echo "   $OUT/chain-binding.txt   $OUT/signer-build.txt"
-[ "$A_OK" -eq 1 ] && echo "   $OUT/netA-PASS.txt"
-[ "$B_OK" -eq 1 ] && echo "   $OUT/netB-PASS.txt   $OUT/netB-forensics.json"
+[ "$A_OK" -eq 1 ] && echo "   $OUT/chainA-PASS.txt"
+[ "$B_OK" -eq 1 ] && echo "   $OUT/chainB-PASS.txt   $OUT/chainB-audit.json"
 echo "=================================================================="
 exit $P1
